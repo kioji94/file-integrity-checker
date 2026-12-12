@@ -1,0 +1,342 @@
+#!/usr/bin/env bash
+#
+# integrity-check - detect tampering of log files using SHA-256 hashes.
+#
+# Commands:
+#   init   <file|dir>   store hashes of a file, or of every file under a directory
+#   check  <file|dir>   compare current hashes with the stored ones
+#   update <file|dir>   accept the current state as the new baseline
+#
+# Exit codes: 0 = all good, 1 = discrepancies found, 2 = usage/runtime error.
+
+set -euo pipefail
+umask 077
+
+readonly VERSION="1.0.0"
+readonly PROG="integrity-check"
+
+DB="${INTEGRITY_DB:-${XDG_DATA_HOME:-${HOME:-/root}/.local/share}/integrity-check/hashes.db}"
+VERBOSE=0
+FORCE=0
+TMP_NEW=""
+TMP_DB=""
+
+trap 'rm -f -- "$TMP_NEW" "$TMP_DB"' EXIT
+
+usage() {
+  cat <<EOF
+$PROG $VERSION - verify log file integrity with SHA-256 hashes
+
+Usage:
+  $PROG [options] init   [--force] <file|dir>
+  $PROG [options] check  <file|dir>
+  $PROG [options] update <file|dir>
+
+Commands:
+  init     Compute and store hashes (first use). Refuses to overwrite an
+           existing baseline unless --force is given.
+  check    Recompute hashes and compare them with the stored ones.
+           Reports MODIFIED, MISSING and NEW (untracked) files.
+  update   Manually re-initialize: store the current hash(es) as the new
+           baseline. For a directory, entries of deleted files are dropped.
+
+Options:
+  -d, --db <file>   Hash database location (default: \$INTEGRITY_DB or
+                    ~/.local/share/integrity-check/hashes.db)
+  -f, --force       With init: overwrite an existing baseline
+  -v, --verbose     With check on a directory: also list unmodified files
+  -h, --help        Show this help
+      --version     Show version
+
+Exit codes: 0 ok, 1 discrepancies found, 2 usage or runtime error.
+EOF
+}
+
+die() {
+  echo "Error: $*" >&2
+  exit 2
+}
+
+# --- hashing -----------------------------------------------------------------
+
+if command -v sha256sum >/dev/null 2>&1; then
+  hash_cmd() { sha256sum; }
+elif command -v shasum >/dev/null 2>&1; then
+  hash_cmd() { shasum -a 256; }
+else
+  die "neither sha256sum nor shasum is available"
+fi
+
+# Print the SHA-256 of file $1. Reading via stdin keeps the output free of
+# the escaping sha256sum applies to unusual file names.
+sha256() {
+  local h
+  h="$(hash_cmd 2>/dev/null < "$1" | cut -d' ' -f1)" || return 1
+  [[ -n $h ]] || return 1
+  printf '%s' "$h"
+}
+
+# --- helpers -----------------------------------------------------------------
+
+resolve() {
+  [[ -n "${1:-}" ]] || die "missing <path> argument (see --help)"
+  realpath -ms -- "$1"
+}
+
+# Print the regular files under directory $1 (NUL separated), or $1 itself.
+list_files() {
+  if [[ -d $1 ]]; then
+    find -H "$1" -type f -print0 | LC_ALL=C sort -z
+  else
+    printf '%s\0' "$1"
+  fi
+}
+
+# Directory prefix used to select database entries belonging to directory $1.
+prune_prefix() {
+  if [[ -d $1 ]]; then printf '%s/' "${1%/}"; fi
+}
+
+# --- database ----------------------------------------------------------------
+# Format: one "<sha256><TAB><absolute path>" line per tracked file.
+
+db_prepare() {
+  local dir
+  dir="$(dirname "$DB")"
+  # umask 077 makes any directory created here mode 700; existing ones are untouched.
+  [[ -d $dir ]] || mkdir -p "$dir"
+  [[ -f $DB ]] || : > "$DB"
+}
+
+db_lookup() {
+  [[ -f $DB ]] || return 1
+  P="$1" awk -F'\t' '$2 == ENVIRON["P"] { print $1; f = 1; exit } END { exit !f }' "$DB"
+}
+
+db_count_under() {
+  [[ -f $DB ]] || { echo 0; return 0; }
+  P="$1" awk -F'\t' 'index($2, ENVIRON["P"]) == 1 { n++ } END { print n + 0 }' "$DB"
+}
+
+# Merge the "<hash>\t<path>" lines of file $1 into the database. Entries with
+# the same path are replaced; entries starting with prefix $2 are dropped.
+db_merge() {
+  local new="$1" prune="${2:-}"
+  db_prepare
+  TMP_DB="$(mktemp "$DB.XXXXXX")"
+  PRUNE="$prune" awk -F'\t' '
+    FILENAME == ARGV[1] { seen[$2] = 1; next }
+    !($2 in seen) && !(ENVIRON["PRUNE"] != "" && index($2, ENVIRON["PRUNE"]) == 1) { print }
+  ' "$new" "$DB" > "$TMP_DB"
+  cat "$new" >> "$TMP_DB"
+  LC_ALL=C sort -t "$(printf '\t')" -k2,2 -o "$TMP_DB" "$TMP_DB"
+  mv -f "$TMP_DB" "$DB"
+  TMP_DB=""
+}
+
+db_remove_exact() {
+  db_prepare
+  TMP_DB="$(mktemp "$DB.XXXXXX")"
+  P="$1" awk -F'\t' '$2 != ENVIRON["P"]' "$DB" > "$TMP_DB"
+  mv -f "$TMP_DB" "$DB"
+  TMP_DB=""
+}
+
+# Hash $1 (file, or every file under a directory) into "<hash>\t<path>" lines
+# in file $2. Fails if any file could not be read.
+hash_to_file() {
+  local target="$1" out="$2" f h unreadable=0
+  : > "$out"
+  while IFS= read -r -d '' f; do
+    if [[ $f == "$DB" ]]; then continue; fi
+    if h="$(sha256 "$f")"; then
+      printf '%s\t%s\n' "$h" "$f" >> "$out"
+    else
+      echo "Cannot read: $f" >&2
+      unreadable=$((unreadable + 1))
+    fi
+  done < <(list_files "$target")
+  (( unreadable == 0 ))
+}
+
+# --- commands ----------------------------------------------------------------
+
+store_hashes() {
+  local target="$1" n
+  TMP_NEW="$(mktemp)"
+  if ! hash_to_file "$target" "$TMP_NEW"; then
+    die "some files are unreadable, nothing was stored (retry with sufficient privileges, e.g. sudo)"
+  fi
+  n="$(wc -l < "$TMP_NEW" | tr -d ' ')"
+  (( n > 0 )) || die "no regular files found in $target"
+  db_merge "$TMP_NEW" "$(prune_prefix "$target")"
+  STORED_COUNT="$n"
+}
+
+is_tracked() {
+  if [[ -d $1 ]]; then
+    (( $(db_count_under "${1%/}/") > 0 ))
+  else
+    db_lookup "$1" >/dev/null
+  fi
+}
+
+cmd_init() {
+  local target
+  target="$(resolve "${1:-}")"
+  [[ -e $target ]] || die "no such file or directory: $target"
+  if (( ! FORCE )) && is_tracked "$target"; then
+    die "already initialized: $target
+       use '$PROG update $target' (or 'init --force') to re-initialize"
+  fi
+  store_hashes "$target"
+  echo "Hashes stored successfully."
+  echo "  $STORED_COUNT file(s) tracked in $DB"
+}
+
+cmd_update() {
+  local target
+  target="$(resolve "${1:-}")"
+  if [[ ! -e $target ]]; then
+    if is_tracked "$target"; then
+      db_remove_exact "$target"
+      echo "Entry removed (file no longer exists)."
+      return 0
+    fi
+    die "no such file or directory: $target"
+  fi
+  store_hashes "$target"
+  if [[ -d $target ]]; then
+    echo "Hashes updated successfully."
+    echo "  $STORED_COUNT file(s) tracked under $target"
+  else
+    echo "Hash updated successfully."
+  fi
+}
+
+check_file() {
+  local file="$1" stored cur
+  if [[ ! -e $file ]]; then
+    if db_lookup "$file" >/dev/null; then
+      echo "Status: Missing (tracked file no longer exists)"
+      return 1
+    fi
+    die "no such file or directory: $file"
+  fi
+  if ! stored="$(db_lookup "$file")"; then
+    echo "Status: Untracked (no stored hash, run '$PROG init $file')"
+    return 1
+  fi
+  if ! cur="$(sha256 "$file")"; then
+    echo "Status: Unreadable (cannot compute hash)"
+    return 1
+  fi
+  if [[ $cur == "$stored" ]]; then
+    echo "Status: Unmodified"
+    return 0
+  fi
+  echo "Status: Modified (Hash mismatch)"
+  echo "  expected: $stored"
+  echo "  actual:   $cur"
+  return 1
+}
+
+check_dir() {
+  local dir="$1" pfx h p f cur
+  local ok=0 modified=0 new=0 missing=0 unreadable=0
+  declare -A tracked=()
+  declare -A seen=()
+  pfx="${dir%/}/"
+
+  while IFS=$'\t' read -r h p; do
+    if [[ $p == "$pfx"* ]]; then tracked["$p"]="$h"; fi
+  done < "$DB"
+  (( ${#tracked[@]} > 0 )) || die "no stored hashes for $dir, run '$PROG init $dir' first"
+
+  while IFS= read -r -d '' f; do
+    if [[ $f == "$DB" ]]; then continue; fi
+    seen["$f"]=1
+    if [[ -z ${tracked[$f]+x} ]]; then
+      echo "NEW         $f"
+      new=$((new + 1))
+      continue
+    fi
+    if ! cur="$(sha256 "$f")"; then
+      echo "UNREADABLE  $f"
+      unreadable=$((unreadable + 1))
+      continue
+    fi
+    if [[ $cur == "${tracked[$f]}" ]]; then
+      ok=$((ok + 1))
+      if (( VERBOSE )); then echo "OK          $f"; fi
+    else
+      echo "MODIFIED    $f"
+      echo "              expected ${tracked[$f]}"
+      echo "              actual   $cur"
+      modified=$((modified + 1))
+    fi
+  done < <(list_files "$dir")
+
+  while IFS= read -r p; do
+    [[ -n $p ]] || continue
+    if [[ -z ${seen[$p]+x} ]]; then
+      echo "MISSING     $p"
+      missing=$((missing + 1))
+    fi
+  done < <(printf '%s\n' "${!tracked[@]}" | LC_ALL=C sort)
+
+  echo
+  echo "Summary: $ok unmodified, $modified modified, $missing missing, $new new, $unreadable unreadable"
+  if (( modified + missing + new + unreadable == 0 )); then
+    echo "Status: Unmodified"
+    return 0
+  fi
+  echo "Status: Discrepancies found (possible tampering)"
+  return 1
+}
+
+cmd_check() {
+  local target
+  target="$(resolve "${1:-}")"
+  [[ -f $DB ]] || die "no hash database at $DB, run '$PROG init <path>' first"
+  if [[ -d $target ]]; then
+    check_dir "$target"
+  else
+    check_file "$target"
+  fi
+}
+
+# --- main --------------------------------------------------------------------
+
+main() {
+  local -a pos=()
+  while (( $# > 0 )); do
+    case "$1" in
+      -h|--help) usage; exit 0 ;;
+      --version) echo "$PROG $VERSION"; exit 0 ;;
+      -d|--db)
+        (( $# >= 2 )) || die "$1 requires an argument"
+        DB="$2"; shift 2 ;;
+      -f|--force) FORCE=1; shift ;;
+      -v|--verbose) VERBOSE=1; shift ;;
+      --) shift; pos+=("$@"); break ;;
+      -*) echo "Error: unknown option: $1" >&2; usage >&2; exit 2 ;;
+      *) pos+=("$1"); shift ;;
+    esac
+  done
+
+  if (( ${#pos[@]} == 0 )); then usage >&2; exit 2; fi
+  if (( ${#pos[@]} > 2 )); then die "too many arguments (see --help)"; fi
+
+  DB="$(realpath -ms -- "$DB")"
+  local cmd="${pos[0]}" target="${pos[1]:-}" rc=0
+  case "$cmd" in
+    init)   cmd_init "$target" || rc=$? ;;
+    check)  cmd_check "$target" || rc=$? ;;
+    update) cmd_update "$target" || rc=$? ;;
+    *) echo "Error: unknown command: $cmd" >&2; usage >&2; exit 2 ;;
+  esac
+  exit "$rc"
+}
+
+main "$@"

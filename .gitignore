@@ -1,0 +1,4 @@
+# Hash databases and temp files
+*.db
+*.db.*
+*.tmp

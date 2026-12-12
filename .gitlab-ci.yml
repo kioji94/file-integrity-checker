@@ -1,0 +1,32 @@
+# Runs on every push to a branch and on merge request pipelines.
+# The workflow rules below avoid duplicate pipelines when a branch has an open MR.
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS
+      when: never
+    - if: $CI_COMMIT_BRANCH
+
+stages:
+  - lint
+  - test
+
+shellcheck:
+  stage: lint
+  image:
+    name: koalaman/shellcheck-alpine:stable
+    entrypoint: [""]
+  script:
+    - shellcheck --version
+    - shellcheck integrity-check tests/run_tests.sh tests/smoke.sh
+
+tests:
+  stage: test
+  image: $IMAGE
+  parallel:
+    matrix:
+      - IMAGE: ["ubuntu:22.04", "ubuntu:24.04", "debian:12"]
+  script:
+    - chmod +x integrity-check tests/run_tests.sh tests/smoke.sh
+    - bash tests/run_tests.sh
+    - bash tests/smoke.sh
