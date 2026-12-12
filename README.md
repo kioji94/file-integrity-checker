@@ -23,7 +23,7 @@ Bash 4.4+, GNU coreutils (`sha256sum`, `realpath`, `sort`), `find`, `awk`. Prese
 ## Installation
 
 ```bash
-git clone <your-repo-url> file-integrity-checker
+git clone https://github.com/kioji94/file-integrity-checker.git
 cd file-integrity-checker
 chmod +x integrity-check
 sudo install -m 0755 integrity-check /usr/local/bin/integrity-check   # optional
